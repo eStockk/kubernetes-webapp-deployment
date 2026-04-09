@@ -1,0 +1,199 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: webapp
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: webapp
+spec:
+  type: ClusterIP
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: webapp
+spec:
+  # Держим 2 реплики постоянно:
+  # - этого достаточно для ночного минимума нагрузки
+  # - остаётся базовая отказоустойчивость даже без autoscaler-магии
+  replicas: 2
+  revisionHistoryLimit: 5
+
+  # Считаем Pod "available" не сразу после readiness, а только если он прожил
+  # ещё 10 секунд без падений. Это уменьшает риск слишком ранней замены пода
+  # во время rolling update.
+  minReadySeconds: 10
+  progressDeadlineSeconds: 600
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Для максимально аккуратного обновления не просаживаем доступность текущих Pod.
+      maxUnavailable: 0
+      # Разрешаем поднять только 1 новый Pod сверху. Так rollout остаётся бережным
+      # к ресурсам кластера и не устраивает лишний пик CPU на старте всех Pod сразу.
+      maxSurge: 1
+
+  selector:
+    matchLabels:
+      app: web
+
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      terminationGracePeriodSeconds: 30
+
+      # В мультизональном кластере стараемся разложить Pod:
+      # 1) по зонам
+      # 2) по отдельным нодам
+      # Используем topology spread, а не жёсткий podAntiAffinity,
+      # чтобы сохранить баланс между HA и schedulability в маленьком кластере из 5 нод.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: web
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: web
+
+      containers:
+        - name: app
+          # Плейсхолдер. В реальном репо заменить на образ приложения.
+          image: ghcr.io/example/web-app:1.0.0
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - name: http
+              containerPort: 8080
+
+          resources:
+            requests:
+              # steady-state около 0.1 CPU, но request в 100m был бы слишком агрессивным:
+              # HPA на CPU видел бы около 100% уже в ровном режиме.
+              # Поэтому фиксируем request чуть выше steady-state.
+              cpu: 250m
+              # По условию память стабильно около 128M.
+              memory: 128Mi
+            limits:
+              # Даём запас на тяжёлые первые запросы / прогрев / JIT / cache warm-up.
+              cpu: "1"
+              # Чуть больше request, чтобы не ловить OOM из-за мелких колебаний.
+              memory: 256Mi
+
+          # Приложение стартует 5-10 секунд. Startup probe отключает liveness/readiness
+          # до завершения инициализации и не даёт Kubernetes преждевременно рестартить Pod.
+          startupProbe:
+            httpGet:
+              path: /startup
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 15  # до 30 секунд на старт
+
+          # Readiness отсоединяет Pod от Service, пока он не готов принимать трафик.
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 2
+
+          # Liveness оставляем отдельным: если процесс завис окончательно, его надо перезапустить.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3
+
+          lifecycle:
+            preStop:
+              exec:
+                # Примитивно, но практично: даём ingress/service-proxy время перестать слать трафик.
+                # В реальном приложении лучше сделать graceful shutdown через SIGTERM + draining.
+                command: ["/bin/sh", "-c", "sleep 10"]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+  namespace: webapp
+spec:
+  # Разрешаем только 1 добровольное нарушение за раз (drain / maintenance).
+  # Это не спасает от внезапного падения ноды, но защищает от слишком агрессивных эвикшенов.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: web
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web
+  namespace: webapp
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web
+
+  # Ночью держим 2 Pod, днём HPA может поднять до 6.
+  # Почему не max=4, если тест показал, что 4 Pod держат пик?
+  # Потому что 4 Pod - это известная ёмкость в штатном режиме.
+  # При деградации зоны/ноды и rollout нужен резерв для восстановления запаса.
+  minReplicas: 2
+  maxReplicas: 6
+
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          # Memory здесь не используем: по условию она почти плоская и не отражает реальную нагрузку.
+          averageUtilization: 70
+
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      selectPolicy: Max
+      policies:
+        # Реагируем быстро: приложение стартует не мгновенно, поэтому поднимать Pod нужно без лишней задумчивости.
+        - type: Pods
+          value: 2
+          periodSeconds: 30
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+
+    scaleDown:
+      # Нагрузка цикличная, поэтому режем реплики медленно, чтобы не флапать на границе дня/вечера.
+      stabilizationWindowSeconds: 900
+      selectPolicy: Min
+      policies:
+        - type: Percent
+          value: 50
+          periodSeconds: 60
+        - type: Pods
+          value: 1
+          periodSeconds: 60

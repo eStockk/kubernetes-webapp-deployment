@@ -1,0 +1,32 @@
+# Этот файл НЕ обязателен для базового решения.
+# Он нужен только если в кластере уже установлен KEDA.
+# Идея: у нас предсказуемый дневной цикл, значит можно заранее держать 4 Pod в рабочие часы,
+# а ночью возвращаться к 2. CPU-триггер сверху остаётся как страховка.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: web-day-night
+  namespace: webapp
+spec:
+  scaleTargetRef:
+    name: web
+
+  minReplicaCount: 2
+  maxReplicaCount: 6
+  pollingInterval: 30
+  cooldownPeriod: 900
+
+  triggers:
+    - type: cron
+      metadata:
+        timezone: Europe/Helsinki
+        # Пример: заранее разгоняемся к дневной нагрузке в будни.
+        # В реальном проекте окно лучше взять из исторических метрик.
+        start: "0 8 * * 1-5"
+        end: "0 21 * * 1-5"
+        desiredReplicas: "4"
+
+    - type: cpu
+      metricType: Utilization
+      metadata:
+        value: "70"
